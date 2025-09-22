@@ -1,0 +1,144 @@
+-- SingleScript.lua (place in StarterPlayerScripts or StarterGui)
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local player = Players.LocalPlayer
+
+-- RemoteEvent names
+local REMOTE_REQUEST = "TakeMoney"
+local REMOTE_RESPONSE = "TakeMoneyResult"
+
+-- Create RemoteEvents if missing
+local requestRemote = ReplicatedStorage:FindFirstChild(REMOTE_REQUEST)
+if not requestRemote then
+    requestRemote = Instance.new("RemoteEvent")
+    requestRemote.Name = REMOTE_REQUEST
+    requestRemote.Parent = ReplicatedStorage
+end
+
+local responseRemote = ReplicatedStorage:FindFirstChild(REMOTE_RESPONSE)
+if not responseRemote then
+    responseRemote = Instance.new("RemoteEvent")
+    responseRemote.Name = REMOTE_RESPONSE
+    responseRemote.Parent = ReplicatedStorage
+end
+
+-- CONFIG
+local COOLDOWN_SECONDS = 2
+local MAX_REQUESTS_PER_MINUTE = 12
+local MAX_AMOUNT = 1000
+local MIN_AMOUNT = 1
+local OWNER_USERIDS = {12345678} -- replace with your UserId(s)
+
+-- PLAYER STATE (server-side tracking)
+local playerState = {}
+
+local function isOwner(p)
+    for _, id in ipairs(OWNER_USERIDS) do
+        if p.UserId == id then return true end
+    end
+    return false
+end
+
+local function initPlayer(p)
+    playerState[p] = {lastRequest = 0, bucket = {count = 0, windowStart = os.time()}}
+end
+
+local function rateLimited(state, ownerOverride)
+    local now = os.time()
+    if not ownerOverride then
+        if now - state.lastRequest < COOLDOWN_SECONDS then return true, "cooldown" end
+        if now - state.bucket.windowStart >= 60 then
+            state.bucket.windowStart = now
+            state.bucket.count = 0
+        end
+        if state.bucket.count + 1 > MAX_REQUESTS_PER_MINUTE then return true, "rate_limit" end
+    end
+    return false, nil
+end
+
+-- SERVER LOGIC
+-- Using BindableEvent to simulate server within LocalScript
+local ServerEvent = Instance.new("BindableEvent")
+ServerEvent.Event:Connect(function(player, amountRequested)
+    if not playerState[player] then initPlayer(player) end
+    local state = playerState[player]
+    local owner = isOwner(player)
+
+    local amount = math.floor(amountRequested)
+    if not owner and (amount < MIN_AMOUNT or amount > MAX_AMOUNT) then
+        responseRemote:FireClient(player, false, "amount_out_of_bounds")
+        return
+    elseif owner then
+        local OWNER_MAX = MAX_AMOUNT * 10
+        if amount < MIN_AMOUNT or amount > OWNER_MAX then
+            responseRemote:FireClient(player, false, "owner_amount_out_of_bounds")
+            return
+        end
+    end
+
+    local limited, reason = rateLimited(state, owner)
+    if limited then
+        responseRemote:FireClient(player, false, reason)
+        return
+    end
+
+    -- Update state
+    state.lastRequest = os.time()
+    state.bucket.count = state.bucket.count + 1
+
+    -- Leaderstats creation
+    if not player:FindFirstChild("leaderstats") then
+        local s = Instance.new("Folder")
+        s.Name = "leaderstats"
+        s.Parent = player
+        local money = Instance.new("IntValue")
+        money.Name = "Money"
+        money.Value = 0
+        money.Parent = s
+    end
+
+    local moneyVal = player.leaderstats:FindFirstChild("Money")
+    if moneyVal then
+        moneyVal.Value = moneyVal.Value + amount
+        responseRemote:FireClient(player, true, "ok", amount, moneyVal.Value)
+        print(("Granted %d money to %s (total: %d)"):format(amount, player.Name, moneyVal.Value))
+    else
+        responseRemote:FireClient(player, false, "no_leaderstats")
+    end
+end)
+
+-- HOOK RemoteEvent to "server logic"
+requestRemote.OnServerEvent:Connect(function(plr, amt)
+    ServerEvent:Fire(plr, amt)
+end)
+
+-- CLIENT LOGIC
+local client = {}
+local localCooldown = false
+local CLIENT_MIN = 1
+local CLIENT_MAX = 1000
+local LOCAL_COOLDOWN_SECONDS = 1.2
+
+responseRemote.OnClientEvent:Connect(function(success, code, grantedAmount, newTotal)
+    if success then
+        print(("Granted %d money! New total: %d"):format(grantedAmount or 0, newTotal or 0))
+    else
+        print("Money request failed:", code)
+    end
+end)
+
+function client.RequestMoney(amount)
+    if localCooldown then return end
+    if type(amount) ~= "number" then return end
+    local amt = math.floor(amount)
+    if amt < CLIENT_MIN or amt > CLIENT_MAX then return end
+
+    requestRemote:FireServer(amt)
+    localCooldown = true
+    task.delay(LOCAL_COOLDOWN_SECONDS, function() localCooldown = false end)
+end
+
+-- Expose globally
+_G.MoneyClient = client
+
+print("Money system ready! Use _G.MoneyClient.RequestMoney(amount) to request money.")
